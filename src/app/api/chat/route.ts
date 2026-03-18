@@ -37,6 +37,34 @@ export async function POST(req: NextRequest) {
   const lifeArch = lifeArchResult.data
   const patterns = patternsResult.data || []
 
+  // Kullanım limiti kontrolü (admin hariç)
+  if (!profile?.is_admin) {
+    const sessionLimit = (profile?.session_limit as number) ?? 30
+
+    // Yeni session açılacaksa (mevcut session yoksa) limit kontrol et
+    if (!sessionId) {
+      const { count } = await supabase
+        .from('sessions')
+        .select('*', { count: 'exact', head: true })
+        .eq('user_id', user.id)
+
+      if ((count || 0) >= sessionLimit) {
+        return new Response(JSON.stringify({
+          error: 'limit_reached',
+          message: `${sessionLimit} konuşma limitine ulaştınız. Devam etmek için mevcut bir konuşmayı açın veya yöneticinizle iletişime geçin.`
+        }), { status: 403 })
+      }
+    }
+
+    // Bloklanmış kullanıcı kontrolü
+    if (profile?.is_blocked) {
+      return new Response(JSON.stringify({
+        error: 'blocked',
+        message: 'Hesabınız askıya alınmıştır.'
+      }), { status: 403 })
+    }
+  }
+
   // Mevcut session'ın son mesajlarını getir (bellek için)
   let recentMessages: { role: 'user' | 'assistant'; content: string }[] = []
   if (sessionId) {

@@ -15,13 +15,15 @@ interface Props {
   profile: Record<string, unknown> | null
   sessions: Array<{ id: string; mentor_id: string; title: string; updated_at: string }>
   lifeArch: Record<string, unknown> | null
+  sessionCount?: number
 }
 
-export default function ChatInterface({ userId, profile, sessions: initialSessions }: Props) {
+export default function ChatInterface({ userId, profile, sessions: initialSessions, sessionCount = 0 }: Props) {
   const supabase = createClient()
   const activeMentorId = (profile?.active_mentor_id as string) || 'council'
   const [selectedMentor, setSelectedMentor] = useState<Mentor>(MENTORS[activeMentorId as keyof typeof MENTORS] || MENTORS.council)
   const [sessions, setSessions] = useState(initialSessions)
+  const [liveSessionCount, setLiveSessionCount] = useState(sessionCount)
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
@@ -31,6 +33,7 @@ export default function ChatInterface({ userId, profile, sessions: initialSessio
   const [showSidebar, setShowSidebar] = useState(true)
   const [loadingSession, setLoadingSession] = useState(false)
   const [inputFocused, setInputFocused] = useState(false)
+  const [speakingId, setSpeakingId] = useState<string | null>(null)
 
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -60,9 +63,28 @@ export default function ChatInterface({ userId, profile, sessions: initialSessio
     setInput('')
   }
 
+  function speak(messageId: string, text: string) {
+    if (speakingId === messageId) {
+      window.speechSynthesis.cancel()
+      setSpeakingId(null)
+      return
+    }
+    window.speechSynthesis.cancel()
+    const utterance = new SpeechSynthesisUtterance(text)
+    utterance.lang = 'tr-TR'
+    utterance.rate = 0.95
+    utterance.onend = () => setSpeakingId(null)
+    utterance.onerror = () => setSpeakingId(null)
+    setSpeakingId(messageId)
+    window.speechSynthesis.speak(utterance)
+  }
+
   async function streamResponse(url: string, body: object, placeholderId: string): Promise<{ sessionId?: string }> {
     const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-    if (!response.ok) throw new Error('API hatası')
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}))
+      throw Object.assign(new Error('API hatası'), { apiError: err })
+    }
     const reader = response.body!.getReader()
     const decoder = new TextDecoder()
     let result: { sessionId?: string } = {}
@@ -99,11 +121,17 @@ export default function ChatInterface({ userId, profile, sessions: initialSessio
       setMessages(prev => prev.map(m => m.id === placeholderId ? { ...m, id: Date.now().toString() } : m))
       if (result.sessionId && result.sessionId !== currentSessionId) {
         setCurrentSessionId(result.sessionId)
+        setLiveSessionCount(prev => prev + 1)
         const { data } = await supabase.from('sessions').select('id, mentor_id, title, created_at, updated_at').eq('user_id', userId).order('updated_at', { ascending: false }).limit(20)
         if (data) setSessions(data)
       }
-    } catch {
-      setMessages(prev => prev.filter(m => m.id !== placeholderId).concat({ id: Date.now().toString(), role: 'assistant', content: 'Bir hata oluştu.', createdAt: new Date().toISOString(), sessionId: currentSessionId || '' }))
+    } catch (err: unknown) {
+      const apiErr = (err as { apiError?: { error?: string; message?: string } }).apiError
+      const errMsg = apiErr?.message || 'Bir hata oluştu.'
+      setMessages(prev => prev.filter(m => m.id !== placeholderId).concat({
+        id: Date.now().toString(), role: 'assistant', content: errMsg,
+        createdAt: new Date().toISOString(), sessionId: currentSessionId || ''
+      }))
     } finally {
       setIsLoading(false)
     }
@@ -214,6 +242,28 @@ export default function ChatInterface({ userId, profile, sessions: initialSessio
           >
             <span style={{ fontSize: '1rem', lineHeight: 1 }}>+</span> Yeni Konuşma
           </button>
+          {/* Session limit bar */}
+          {!profile?.is_admin && (() => {
+            const limit = (profile?.session_limit as number) || 30
+            const pct = Math.min((liveSessionCount / limit) * 100, 100)
+            const color = pct >= 100 ? '#e05555' : pct >= 80 ? '#f0a050' : 'var(--text-muted)'
+            return (
+              <div style={{ marginTop: '0.75rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.3rem' }}>
+                  <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)', fontFamily: 'sans-serif' }}>Konuşmalar</span>
+                  <span style={{ fontSize: '0.68rem', color, fontFamily: 'sans-serif' }}>{liveSessionCount} / {limit}</span>
+                </div>
+                <div style={{ height: '2px', background: 'var(--border)', borderRadius: '2px' }}>
+                  <div style={{ width: `${pct}%`, height: '100%', borderRadius: '2px', background: pct >= 100 ? '#e05555' : pct >= 80 ? '#f0a050' : 'rgba(201,168,76,0.5)', transition: 'width 0.3s' }} />
+                </div>
+                {pct >= 100 && (
+                  <p style={{ fontSize: '0.67rem', color: '#e05555', fontFamily: 'sans-serif', marginTop: '0.3rem', lineHeight: '1.4' }}>
+                    Limit doldu. Yeni konuşma açılamaz.
+                  </p>
+                )}
+              </div>
+            )
+          })()}
         </div>
 
         {/* Sessions */}
@@ -254,6 +304,7 @@ export default function ChatInterface({ userId, profile, sessions: initialSessio
             { href: '/life-architecture', icon: '🏛️', label: 'Yaşam Mimarisi' },
             { href: '/patterns', icon: '◎', label: 'Kalıplarım' },
             { href: '/settings', icon: '⚙', label: 'Ayarlar' },
+            ...(profile?.is_admin ? [{ href: '/admin', icon: '◈', label: 'Admin Paneli' }] : []),
           ].map(item => (
             <Link key={item.href} href={item.href} style={{ textDecoration: 'none', display: 'block' }}>
               <div style={{
@@ -370,7 +421,7 @@ export default function ChatInterface({ userId, profile, sessions: initialSessio
             <WelcomeScreen mentor={selectedMentor} userName={userName} onSend={sendMessage} />
           ) : (
             <div style={{ maxWidth: '700px', margin: '0 auto' }}>
-              {messages.map(msg => <MessageBubble key={msg.id} message={msg} mentor={selectedMentor} />)}
+              {messages.map(msg => <MessageBubble key={msg.id} message={msg} mentor={selectedMentor} speakingId={speakingId} onSpeak={speak} />)}
               <div ref={messagesEndRef} />
             </div>
           )}
@@ -446,10 +497,16 @@ export default function ChatInterface({ userId, profile, sessions: initialSessio
 }
 
 // ─── Message Bubble ───────────────────────────────────────────────────────────
-function MessageBubble({ message, mentor }: { message: Message; mentor: Mentor }) {
+function MessageBubble({ message, mentor, speakingId, onSpeak }: {
+  message: Message
+  mentor: Mentor
+  speakingId: string | null
+  onSpeak: (messageId: string, text: string) => void
+}) {
   const isUser = message.role === 'user'
   const isNotice = message.content.startsWith('—') && message.content.endsWith('—')
   const isTyping = message.content === '' && message.role === 'assistant'
+  const isSpeaking = speakingId === message.id
 
   if (isNotice) {
     return (
@@ -487,28 +544,52 @@ function MessageBubble({ message, mentor }: { message: Message; mentor: Mentor }
       </div>
 
       {/* Bubble */}
-      <div style={{
-        maxWidth: '78%',
-        background: isUser
-          ? 'linear-gradient(135deg, rgba(22, 38, 82, 0.5), rgba(18,30,68,0.4))'
-          : 'var(--surface)',
-        border: `1px solid ${isUser ? 'rgba(50,80,160,0.3)' : 'var(--border)'}`,
-        borderRadius: isUser ? '14px 4px 14px 14px' : '4px 14px 14px 14px',
-        padding: '0.9rem 1.1rem',
-        boxShadow: isUser ? 'none' : '0 2px 16px rgba(0,0,0,0.15)'
-      }}>
-        {isTyping ? (
-          <div style={{ display: 'flex', gap: '5px', alignItems: 'center', padding: '0.2rem 0' }}>
-            <div className="thinking-dot" /><div className="thinking-dot" /><div className="thinking-dot" />
-          </div>
-        ) : (
-          <div style={{
-            color: 'var(--text)', fontSize: '0.9rem',
-            lineHeight: '1.75', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-            fontFamily: isUser ? 'sans-serif' : 'Georgia, serif'
-          }}>
-            {message.content}
-          </div>
+      <div style={{ maxWidth: '78%', display: 'flex', flexDirection: 'column', gap: '0.375rem', alignItems: isUser ? 'flex-end' : 'flex-start' }}>
+        <div style={{
+          background: isUser
+            ? 'linear-gradient(135deg, rgba(22, 38, 82, 0.5), rgba(18,30,68,0.4))'
+            : 'var(--surface)',
+          border: `1px solid ${isUser ? 'rgba(50,80,160,0.3)' : 'var(--border)'}`,
+          borderRadius: isUser ? '14px 4px 14px 14px' : '4px 14px 14px 14px',
+          padding: '0.9rem 1.1rem',
+          boxShadow: isUser ? 'none' : '0 2px 16px rgba(0,0,0,0.15)'
+        }}>
+          {isTyping ? (
+            <div style={{ display: 'flex', gap: '5px', alignItems: 'center', padding: '0.2rem 0' }}>
+              <div className="thinking-dot" /><div className="thinking-dot" /><div className="thinking-dot" />
+            </div>
+          ) : (
+            <div style={{
+              color: 'var(--text)', fontSize: '0.9rem',
+              lineHeight: '1.75', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+              fontFamily: isUser ? 'sans-serif' : 'Georgia, serif'
+            }}>
+              {message.content}
+            </div>
+          )}
+        </div>
+        {/* TTS button — only for non-empty assistant messages */}
+        {!isUser && !isTyping && message.content && (
+          <button
+            onClick={() => onSpeak(message.id, message.content)}
+            title={isSpeaking ? 'Durdur' : 'Sesli dinle'}
+            style={{
+              background: isSpeaking ? 'rgba(201,168,76,0.12)' : 'none',
+              border: `1px solid ${isSpeaking ? 'rgba(201,168,76,0.3)' : 'transparent'}`,
+              borderRadius: '6px',
+              padding: '0.2rem 0.5rem',
+              color: isSpeaking ? 'var(--accent)' : 'var(--text-muted)',
+              cursor: 'pointer',
+              fontSize: '0.72rem',
+              fontFamily: 'sans-serif',
+              display: 'flex', alignItems: 'center', gap: '0.3rem',
+              transition: 'all 0.15s'
+            }}
+            onMouseEnter={e => { if (!isSpeaking) { e.currentTarget.style.borderColor = 'var(--border)'; e.currentTarget.style.color = 'var(--text-secondary)' } }}
+            onMouseLeave={e => { if (!isSpeaking) { e.currentTarget.style.borderColor = 'transparent'; e.currentTarget.style.color = 'var(--text-muted)' } }}
+          >
+            {isSpeaking ? '◼ Durdur' : '▶ Dinle'}
+          </button>
         )}
       </div>
     </div>
